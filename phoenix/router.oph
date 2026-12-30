@@ -1,0 +1,179 @@
+// Routing and the middleware chain.
+import url from "url"
+import { prop } from "./util"
+
+function segments(text) {
+  return text.split("/").filter((s) => s != "")
+}
+
+// Returns { params, used } when the pattern matches the start of `parts`, else null.
+// Supports :name, optional :name?, and a trailing * or *name.
+function matchPath(pattern, parts, exact) {
+  const params = {}
+  let used = 0
+  for (const seg of pattern) {
+    if (seg.startsWith("*")) {
+      const name = seg.length > 1 ? seg.slice(1) : "*"
+      params[name] = parts.slice(used).map((p) => url.decode(p)).join("/")
+      return { params, used: parts.length }
+    }
+    if (seg.startsWith(":")) {
+      const optional = seg.endsWith("?")
+      const name = optional ? seg.slice(1, -1) : seg.slice(1)
+      if (used < parts.length) {
+        params[name] = url.decode(parts[used])
+        used++
+      } else if (!optional) {
+        return null
+      }
+      continue
+    }
+    if (used >= parts.length || url.decode(parts[used]).toLowerCase() != seg.toLowerCase()) { return null }
+    used++
+  }
+  if (exact && used < parts.length) { return null }
+  return { params, used }
+}
+
+// Run one handler. Thrown errors and rejected promises both go to `next`.
+function call(handler, error, req, res, next) {
+  try {
+    const result = error == null ? handler(req, res, next) : handler(error, req, res, next)
+    if (result instanceof Promise) {
+      return result.catch((e) => next(e ?? new Error("promise rejected with null")))
+    }
+    return result
+  } catch (e) {
+    return next(e ?? new Error("null was thrown"))
+  }
+}
+
+// Error handlers declare four parameters: (err, req, res, next).
+function accepts(handler, error) {
+  return (handler.length == 4) == (error != null)
+}
+
+export class RouterCore {
+  layers = []
+  mergeParams = false
+
+  constructor(options = {}) {
+    this.mergeParams = options.mergeParams ?? false
+  }
+
+  // use(fn), use("/prefix", fn, router, [fn, fn])
+  use(...args) {
+    let prefix = "/"
+    if (args.length > 0 && typeof args[0] == "string") { prefix = args.shift() }
+    const items = args.flat()
+    if (items.length == 0) { throw new TypeError("use() needs a middleware function or router") }
+    for (const item of items) {
+      const isRouter = item instanceof RouterCore
+      if (!isRouter && typeof item != "function") {
+        throw new TypeError("use() needs a middleware function or router")
+      }
+      this.layers.push({
+        method: null, pattern: segments(prefix), mount: true,
+        router: isRouter ? item : null, handlers: isRouter ? [] : [item],
+      })
+    }
+    return this
+  }
+
+  add(method, routePath, handlers) {
+    const list = handlers.flat()
+    if (list.length == 0 || !list.every((h) => typeof h == "function")) {
+      throw new TypeError(`route ${routePath} needs handler functions`)
+    }
+    this.layers.push({
+      method, pattern: segments(routePath), mount: false, router: null, handlers: list,
+    })
+    return this
+  }
+
+  get(routePath, ...handlers) { return this.add("GET", routePath, handlers) }
+  post(routePath, ...handlers) { return this.add("POST", routePath, handlers) }
+  put(routePath, ...handlers) { return this.add("PUT", routePath, handlers) }
+  patch(routePath, ...handlers) { return this.add("PATCH", routePath, handlers) }
+  delete(routePath, ...handlers) { return this.add("DELETE", routePath, handlers) }
+  head(routePath, ...handlers) { return this.add("HEAD", routePath, handlers) }
+  options(routePath, ...handlers) { return this.add("OPTIONS", routePath, handlers) }
+  all(routePath, ...handlers) { return this.add(null, routePath, handlers) }
+
+  route(routePath) {
+    const router = this
+    const chain = {}
+    chain.get = (...h) => { router.add("GET", routePath, h); return chain }
+    chain.post = (...h) => { router.add("POST", routePath, h); return chain }
+    chain.put = (...h) => { router.add("PUT", routePath, h); return chain }
+    chain.patch = (...h) => { router.add("PATCH", routePath, h); return chain }
+    chain.delete = (...h) => { router.add("DELETE", routePath, h); return chain }
+    chain.all = (...h) => { router.add(null, routePath, h); return chain }
+    return chain
+  }
+
+  // Walk the layers; call `done(error)` when none of them ends the response.
+  dispatch(req, res, error, done) {
+    const saved = { path: req.path, baseUrl: req.baseUrl, params: req.params }
+    const parts = segments(saved.path)
+    let index = 0
+
+    const restore = () => {
+      req.path = saved.path
+      req.baseUrl = saved.baseUrl
+      req.params = saved.params
+    }
+
+    const next = (err = null) => {
+      restore()
+      if (err == "router") { return done(null) }
+      if (err == "route") { err = null }
+
+      while (index < this.layers.length) {
+        const layer = this.layers[index]
+        index++
+        if (layer.method != null && layer.method != req.method &&
+            !(layer.method == "GET" && req.method == "HEAD")) { continue }
+        const found = matchPath(layer.pattern, parts, !layer.mount)
+        if (found == null) { continue }
+        const base = this.mergeParams ? saved.params : {}
+        const params = { ...base, ...found.params }
+
+        if (layer.mount) {
+          if (layer.router == null && !accepts(layer.handlers[0], err)) { continue }
+          req.baseUrl = saved.baseUrl + parts.slice(0, found.used).map((p) => `/${p}`).join("")
+          req.path = "/" + parts.slice(found.used).join("/")
+          req.params = params
+          if (layer.router != null) {
+            // a child with mergeParams sees the parameters of the mount path
+            return layer.router.dispatch(req, res, err, next)
+          }
+          return call(layer.handlers[0], err, req, res, next)
+        }
+
+        if (!layer.handlers.some((h) => accepts(h, err))) { continue }
+        req.params = params
+        return this.runRoute(layer.handlers, err, req, res, next)
+      }
+      return done(err)
+    }
+
+    return next(error)
+  }
+
+  // The handlers of a single route: next() moves along them, next("route") leaves.
+  runRoute(handlers, error, req, res, out) {
+    let index = 0
+    const next = (err = null) => {
+      if (err == "route") { return out(null) }
+      if (err == "router") { return out(err) }
+      while (index < handlers.length) {
+        const handler = handlers[index]
+        index++
+        if (accepts(handler, err)) { return call(handler, err, req, res, next) }
+      }
+      return out(err)
+    }
+    return next(error)
+  }
+}

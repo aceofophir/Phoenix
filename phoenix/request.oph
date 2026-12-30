@@ -1,0 +1,44 @@
+// The `req` object. It is a plain object, so middleware can attach anything to it
+// and reading a property that was never set gives null.
+import url from "url"
+import { decodeForm } from "./util"
+
+function parseCookies(header) {
+  const out = {}
+  for (const piece of header.split(";")) {
+    const parts = piece.split("=")
+    if (parts.length < 2) { continue }
+    const name = parts[0].trim()
+    if (!Object.has(out, name)) { out[name] = url.decode(parts.slice(1).join("=").trim()) }
+  }
+  return out
+}
+
+export function makeRequest(raw) {
+  const mark = raw.url.split("?")
+  return {
+    method: raw.method,
+    url: raw.url,
+    originalUrl: raw.url,
+    path: raw.path,
+    baseUrl: "",
+    query: decodeForm(mark.slice(1).join("?")),
+    params: {},
+    headers: raw.headers,
+    cookies: parseCookies(raw.headers.cookie ?? ""),
+    hostname: (raw.headers.host ?? "").split(":")[0],
+    rawBody: raw.body,
+    body: null,
+    file: null,
+    files: null,
+
+    get(name) { return this.headers[name.toLowerCase()] },
+    header(name) { return this.headers[name.toLowerCase()] },
+
+    // req.is("json"), req.is("multipart/form-data")
+    is(kind) {
+      const type = (this.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase()
+      return type == kind || type.endsWith(`/${kind}`) || type.endsWith(`+${kind}`)
+    },
+  }
+}

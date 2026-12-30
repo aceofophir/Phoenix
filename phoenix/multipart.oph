@@ -1,0 +1,178 @@
+// multipart/form-data, with the same shape as multer:
+//   const upload = multipart({ dest: "uploads" })
+//   app.post("/avatar", upload.single("avatar"), handler)
+//
+// The body is only ever cut with split() and join(), which keep bytes exactly.
+// slice() and indexOf() work on characters and would damage binary files.
+import fs from "fs"
+import path from "path"
+import crypto from "crypto"
+import { HttpError, addValue } from "./util"
+import { byteLength } from "./middleware"
+
+function boundaryOf(type) {
+  for (const piece of type.split(";").slice(1)) {
+    const pair = piece.split("=")
+    if (pair[0].trim().toLowerCase() == "boundary") {
+      let value = pair.slice(1).join("=").trim()
+      if (value.startsWith('"') && value.endsWith('"') && value.length > 1) { value = value.slice(1, -1) }
+      return value
+    }
+  }
+  return ""
+}
+
+// form-data; name="a"; filename="x;y.txt"  ->  { name: "a", filename: "x;y.txt" }
+function disposition(value) {
+  const out = {}
+  let key = ""
+  let text = ""
+  let inKey = true
+  let quoted = false
+  const store = () => {
+    if (!inKey) { out[key.trim().toLowerCase()] = text }
+    key = ""
+    text = ""
+    inKey = true
+  }
+  for (const ch of value) {
+    if (quoted) {
+      if (ch == '"') { quoted = false } else { text += ch }
+    } else if (ch == ";") {
+      store()
+    } else if (inKey) {
+      if (ch == "=") { inKey = false } else { key += ch }
+    } else if (ch == '"') {
+      quoted = true
+    } else {
+      text += ch
+    }
+  }
+  store()
+  return out
+}
+
+function malformed() {
+  return new HttpError(400, "Malformed multipart body", "BAD_MULTIPART")
+}
+
+// Returns [{ name, filename, type, data }]; filename is null for ordinary fields.
+export function parseMultipart(body, contentType, maxParts = 1000) {
+  const boundary = boundaryOf(contentType)
+  if (boundary == "") { throw malformed() }
+  const chunks = ("\r\n" + body).split(`\r\n--${boundary}`)
+  if (chunks.length > maxParts + 2) { throw new HttpError(413, "Too many parts", "LIMIT_PART_COUNT") }
+
+  const parts = []
+  for (const chunk of chunks.slice(1)) {
+    if (chunk.startsWith("--")) { return parts }       // closing delimiter
+    const sections = chunk.split("\r\n\r\n")
+    if (sections.length < 2) { throw malformed() }
+    const headers = {}
+    for (const line of sections[0].split("\r\n")) {
+      const pair = line.split(":")
+      if (pair.length > 1) { headers[pair[0].trim().toLowerCase()] = pair.slice(1).join(":").trim() }
+    }
+    const info = disposition(headers["content-disposition"] ?? "")
+    if (info.name == null) { throw malformed() }
+    parts.push({
+      name: info.name,
+      filename: info.filename,
+      type: headers["content-type"] ?? "text/plain",
+      data: sections.slice(1).join("\r\n\r\n"),
+    })
+  }
+  throw malformed()                                     // never saw the closing delimiter
+}
+
+// Options:
+//   dest        save files into this directory (otherwise they stay in file.buffer)
+//   limits      { fileSize, files, fields, fieldSize, parts }, sizes in bytes
+//   fileFilter  (req, file) => boolean; false skips the file, throwing rejects the request
+export function multipart(options = {}) {
+  const dest = options.dest
+  const limits = options.limits ?? {}
+  if (dest != null) { fs.mkdir(dest) }
+
+  // `rules` maps a field name to its maximum file count; null accepts any field.
+  const run = (req, rules) => {
+    const parts = parseMultipart(req.rawBody, req.get("content-type"), limits.parts ?? 1000)
+    const body = {}
+    const accepted = []
+    const counts = {}
+    let fields = 0
+
+    for (const part of parts) {
+      if (part.filename == null) {
+        fields++
+        if (fields > (limits.fields ?? 1000)) { throw new HttpError(413, "Too many fields", "LIMIT_FIELD_COUNT") }
+        if (limits.fieldSize != null && byteLength(part.data) > limits.fieldSize) {
+          throw new HttpError(413, `Field too large: ${part.name}`, "LIMIT_FIELD_VALUE")
+        }
+        addValue(body, part.name, part.data)
+        continue
+      }
+      if (part.filename == "" && part.data == "") { continue }   // empty file input
+
+      counts[part.name] = (counts[part.name] ?? 0) + 1
+      if (rules != null && (!Object.has(rules, part.name) || counts[part.name] > rules[part.name])) {
+        throw new HttpError(400, `Unexpected file field: ${part.name}`, "LIMIT_UNEXPECTED_FILE")
+      }
+      const file = {
+        fieldname: part.name,
+        originalname: part.filename,       // from the client: never use it as a path
+        mimetype: part.type,               // from the client: not verified
+        size: byteLength(part.data),
+        buffer: part.data,
+      }
+      if (options.fileFilter != null && !options.fileFilter(req, file)) { continue }
+      if (limits.fileSize != null && file.size > limits.fileSize) {
+        throw new HttpError(413, `File too large: ${part.name}`, "LIMIT_FILE_SIZE")
+      }
+      accepted.push(file)
+      if (limits.files != null && accepted.length > limits.files) {
+        throw new HttpError(413, "Too many files", "LIMIT_FILE_COUNT")
+      }
+    }
+
+    // Write only after everything passed, so a rejected request leaves nothing behind.
+    if (dest != null) {
+      for (const file of accepted) {
+        file.filename = crypto.randomHex(16)
+        file.destination = dest
+        file.path = path.join(dest, file.filename)
+        fs.writeFile(file.path, file.buffer)
+        file.buffer = null
+      }
+    }
+    req.body = body
+    return accepted
+  }
+
+  const middleware = (rules, assign) => (req, res, next) => {
+    if (!req.is("multipart/form-data")) { return next() }
+    assign(req, run(req, rules))
+    return next()
+  }
+
+  return {
+    single: (name) => middleware(Object.fromEntries([[name, 1]]), (req, files) => {
+      req.file = files.length > 0 ? files[0] : null
+    }),
+    array: (name, max = 1000) => middleware(Object.fromEntries([[name, max]]), (req, files) => {
+      req.files = files
+    }),
+    // fields([{ name: "avatar", maxCount: 1 }, { name: "photos" }])
+    fields: (spec) => middleware(
+      Object.fromEntries(spec.map((f) => [f.name, f.maxCount ?? 1000])),
+      (req, files) => {
+        req.files = {}
+        for (const file of files) {
+          if (!Object.has(req.files, file.fieldname)) { req.files[file.fieldname] = [] }
+          req.files[file.fieldname].push(file)
+        }
+      }),
+    any: () => middleware(null, (req, files) => { req.files = files }),
+    none: () => middleware({}, (req, files) => {}),
+  }
+}

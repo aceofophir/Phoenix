@@ -1,0 +1,223 @@
+// End-to-end tests: a real server, with curl as the client.  Needs curl.
+//   ophir tests/test.oph
+import fs from "fs"
+import path from "path"
+import os from "os"
+import child from "child_process"
+import crypto from "crypto"
+import assert from "assert"
+import {
+  phoenix, Router, json, urlencoded, text, serveStatic, multipart, HttpError, byteLength,
+} from "../phoenix/phoenix"
+
+const dir = path.join(os.tmpdir(), `phoenix-test-${crypto.randomHex(4)}`)
+const pub = path.join(dir, "public")
+const uploads = path.join(dir, "uploads")
+fs.mkdir(path.join(pub, "docs"))
+fs.writeFile(path.join(pub, "docs", "index.html"), "<p>docs</p>")
+fs.writeFile(path.join(pub, "a b.txt"), "spaced")
+fs.writeFile(path.join(pub, ".secret"), "no")
+fs.writeFile(path.join(dir, "outside.txt"), "no")
+
+const app = phoenix()
+app.use(json({ limit: 1000 }))
+app.use(urlencoded())
+app.use(text())
+app.use("/static", serveStatic(pub))
+
+app.get("/", (req, res) => res.send("<b>home</b>"))
+app.get("/users/:id/files/*path", (req, res) => res.json(req.params))
+app.get("/opt/:name?", (req, res) => res.json({ name: req.params.name }))
+app.get("/q", (req, res) => res.json(req.query))
+app.post("/echo", (req, res) => res.json({ body: req.body }))
+app.delete("/thing", (req, res) => res.sendStatus(204))
+app.route("/book").get((req, res) => res.send("get")).post((req, res) => res.send("post"))
+
+app.get("/skip",
+  (req, res, next) => next("route"),
+  (req, res) => res.send("not this"))
+app.get("/skip", (req, res) => res.send("second route"))
+
+const trace = (tag) => (req, res, next) => {
+  req.trace = (req.trace ?? "") + tag
+  return next()
+}
+app.get("/chain", trace("a"), [trace("b"), trace("c")], (req, res) => res.send(req.trace))
+
+app.get("/boom", (req, res) => { throw new Error("secret detail") })
+app.get("/boom-async", async (req, res) => {
+  await sleep(5)
+  throw new HttpError(418, "teapot")
+})
+app.get("/later", (req, res) => { setTimeout(() => res.send("later"), 20) })
+app.get("/cookies", (req, res) => {
+  res.cookie("a", "1", { httpOnly: true }).cookie("b", "x y; z").cookie("c", "3")
+  res.send(req.cookies)
+})
+app.get("/go", (req, res) => res.redirect("/q"))
+app.get("/file", (req, res) => res.sendFile(req.query.name, { root: pub }))
+app.get("/download", (req, res) => res.download(path.join(pub, "a b.txt")))
+
+const shop = Router({ mergeParams: true })
+shop.use((req, res, next) => {
+  res.set("X-Shop", req.params.shop)
+  return next()
+})
+shop.get("/items/:item", (req, res) =>
+  res.json({ ...req.params, path: req.path, base: req.baseUrl }))
+app.use("/shops/:shop", shop)
+app.get("/shops/:shop/after", (req, res) => res.send(`${req.path} [${req.baseUrl}]`))
+
+const memory = multipart({ limits: { fileSize: 6_000_000 } })
+const disk = multipart({ dest: uploads, limits: { fileSize: 1000, files: 2 } })
+const describe = (f) => ({
+  field: f.fieldname, name: f.originalname, type: f.mimetype, size: f.size,
+  sha: crypto.hash("sha256", f.buffer),
+})
+app.post("/any", memory.any(), (req, res) =>
+  res.json({ body: req.body, files: req.files.map(describe) }))
+app.post("/single", memory.single("doc"), (req, res) =>
+  res.json({ name: req.file?.originalname }))
+app.post("/fields", memory.fields([{ name: "one", maxCount: 1 }, { name: "many" }]), (req, res) =>
+  res.json(Object.fromEntries(Object.entries(req.files).map(([k, v]) => [k, v.length]))))
+app.post("/disk", disk.array("f"), (req, res) =>
+  res.json(req.files.map((f) => ({ path: f.path, size: f.size }))))
+app.post("/text-only", memory.none(), (req, res) => res.json(req.body))
+const filtered = multipart({ fileFilter: (req, f) => f.mimetype == "image/png" })
+app.post("/png", filtered.array("f"), (req, res) => res.send(`${req.files.length}`))
+
+const server = app.listen(0)
+const base = `http://127.0.0.1:${server.port}`
+let count = 0
+
+async function curl(target, ...args) {
+  const out = path.join(dir, "reply")
+  const head = path.join(dir, "head")
+  const result = await child.execFileAsync("curl",
+    ["-sS", "--max-time", "20", "--path-as-is", "-o", out, "-D", head, "-H", "Expect:",
+     ...args, `${base}${target}`])
+  assert.equal(result.status, 0, result.output)
+  const lines = fs.readFile(head).split("\r\n")
+  count++
+  return {
+    status: Number.parse(lines[0].split(" ")[1]),
+    head: lines,
+    body: fs.exists(out) ? fs.readFile(out) : "",
+  }
+}
+
+async function expect(target, status, body, ...args) {
+  const r = await curl(target, ...args)
+  assert.equal(r.status, status, `${target}: status ${r.status}, body ${r.body}`)
+  if (body != null) { assert.equal(r.body, body, `${target}: ${r.body}`) }
+  return r
+}
+
+const hasHeader = (r, line) => r.head.some((h) => h.toLowerCase() == line.toLowerCase())
+
+// routing
+await expect("/", 200, "<b>home</b>")
+await expect("/users/7/files/a/b%20c", 200, '{"id":"7","path":"a/b c"}')
+await expect("/opt", 200, '{"name":null}')
+await expect("/opt/z%2Fy", 200, '{"name":"z/y"}')
+await expect("/q?a=1&a=2&b=x+y&c=%26", 200, '{"a":["1","2"],"b":"x y","c":"&"}')
+await expect("/thing", 204, "", "-X", "DELETE")
+await expect("/book", 200, "get")
+await expect("/book", 200, "post", "-X", "POST")
+await expect("/skip", 200, "second route")
+await expect("/chain", 200, "abc")
+await expect("/later", 200, "later")
+await expect("/missing", 404, "Cannot GET /missing")
+await expect("/", 200, null, "-I")
+
+// routers
+const shopReply = await expect("/shops/acme/items/9", 200,
+  '{"shop":"acme","item":"9","path":"/items/9","base":"/shops/acme"}')
+assert.ok(hasHeader(shopReply, "x-shop: acme"))
+await expect("/shops/acme/after", 200, "/shops/acme/after []")
+
+// errors
+await expect("/boom", 500, "Internal Server Error")
+await expect("/boom-async", 418, "teapot")
+
+// bodies
+const JSON_TYPE = "Content-Type: application/json"
+await expect("/echo", 200, '{"body":{"n":1}}', "-H", JSON_TYPE, "-d", '{"n":1}')
+await expect("/echo", 400, "Invalid JSON body", "-H", JSON_TYPE, "-d", "{oops")
+await expect("/echo", 413, "Payload Too Large", "-H", JSON_TYPE, "-d", `"${"é".repeat(600)}"`)
+await expect("/echo", 200, '{"body":{"a":["1","2"],"b":"c d"}}', "-d", "a=1&a=2&b=c+d")
+await expect("/echo", 200, '{"body":"plain"}', "-H", "Content-Type: text/plain", "-d", "plain")
+
+// responses
+const cookies = await expect("/cookies", 200, '{"seen":"a b"}', "-b", "seen=a%20b")
+const set = cookies.head.filter((h) => h.toLowerCase().startsWith("set-cookie:"))
+assert.deepEqual(set.map((h) => h.split(": ")[1]),
+  ["a=1; Path=/; HttpOnly", "b=x%20y%3B%20z; Path=/", "c=3; Path=/"])
+assert.ok(hasHeader(await expect("/go", 302, null), "location: /q"))
+assert.ok(hasHeader(await expect("/download", 200, "spaced"),
+  'content-disposition: attachment; filename="a b.txt"'))
+
+// static files
+await expect("/static/a%20b.txt", 200, "spaced")
+assert.ok(hasHeader(await expect("/static/docs?v=1", 301, null), "location: /static/docs/?v=1"))
+assert.ok(hasHeader(await expect("//static//docs", 301, null), "location: /static/docs/"))
+await expect("/static/docs/", 200, "<p>docs</p>")
+await expect("/static/.secret", 404, null)
+await expect("/static/../outside.txt", 404, null)
+await expect("/static/%2e%2e/outside.txt", 404, null)
+await expect("/static/..%2foutside.txt", 404, null)
+await expect("/static/a%00", 404, null)
+await expect("/file?name=a+b.txt", 200, "spaced")
+await expect("/file?name=../outside.txt", 403, "Forbidden")
+await expect("/file?name=/etc/passwd", 403, "Forbidden")
+
+// multipart: bytes must survive exactly
+const bin = path.join(dir, "data.bin")
+const made = await child.execFileAsync("sh", ["-c",
+  `{ head -c 300000 /dev/urandom; printf '\\r\\n\\r\\n--\\000\\377\\r\\n'; head -c 3000 /dev/urandom; printf '\\r\\n'; } > '${bin}'; sha256sum '${bin}'; wc -c < '${bin}'`])
+const fields = made.output.split("\n")
+const sha = fields[0].split(" ")[0]
+const size = Number.parse(fields[1].trim())
+
+const upload = await expect("/any", 200, null,
+  "-F", "title=héllo ✓", "-F", "tag=a", "-F", "tag=b",
+  "-F", `file=@${bin};filename=ré;sumé.bin;type=application/x-test`)
+const partial = JSON.parse(upload.body)
+assert.deepEqual(partial.body, { title: "héllo ✓", tag: ["a", "b"] })
+assert.equal(partial.files[0].sha, sha, "uploaded bytes differ")
+assert.equal(partial.files[0].size, size)
+assert.equal(partial.files[0].type, "application/x-test")
+
+const small = path.join(dir, "small.txt")
+fs.writeFile(small, "é".repeat(10))
+assert.equal(byteLength(fs.readFile(small)), 20)
+const big = path.join(dir, "big.txt")
+fs.writeFile(big, "x".repeat(1001))
+
+await expect("/single", 200, '{"name":"small.txt"}', "-F", `doc=@${small}`)
+const none = path.join(dir, "none")
+fs.writeFile(none, "")
+await expect("/single", 200, '{"name":null}', "-F", `doc=@${none};filename=`)
+await expect("/echo", 411, "Length Required", "-H", "Transfer-Encoding: chunked", "-d", "a=1")
+await expect("/single", 400, "Unexpected file field: other", "-F", `other=@${small}`)
+await expect("/single", 400, "Unexpected file field: doc", "-F", `doc=@${small}`, "-F", `doc=@${small}`)
+await expect("/fields", 200, '{"one":1,"many":2}',
+  "-F", `one=@${small}`, "-F", `many=@${small}`, "-F", `many=@${small}`)
+await expect("/text-only", 200, '{"a":"1"}', "-F", "a=1")
+await expect("/text-only", 400, "Unexpected file field: a", "-F", `a=@${small}`)
+await expect("/png", 200, "1", "-F", `f=@${small};type=image/png`, "-F", `f=@${small}`)
+
+await expect("/disk", 413, "File too large: f", "-F", `f=@${small}`, "-F", `f=@${big}`)
+assert.equal(fs.readdir(uploads).length, 0, "a rejected upload left files behind")
+await expect("/disk", 413, "Too many files", "-F", `f=@${small}`, "-F", `f=@${small}`, "-F", `f=@${small}`)
+const saved = JSON.parse((await expect("/disk", 200, null, "-F", `f=@${small};filename=../../evil`)).body)
+assert.equal(path.dirname(saved[0].path), uploads)
+assert.equal(fs.readFile(saved[0].path), "é".repeat(10))
+
+const TYPE = "Content-Type: multipart/form-data; boundary=B"
+await expect("/any", 400, "Malformed multipart body", "-H", TYPE, "--data-binary", "--B\r\nnot finished")
+await expect("/any", 400, "Malformed multipart body", "-H", "Content-Type: multipart/form-data", "-d", "x")
+
+server.close()
+await child.execFileAsync("rm", ["-rf", dir])
+console.log(`phoenix tests passed (${count} requests)`)

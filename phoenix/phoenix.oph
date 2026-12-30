@@ -1,0 +1,66 @@
+// Phoenix: an Express-style web microframework for OphirScript.
+import http from "http"
+import { RouterCore } from "./router"
+import { makeRequest } from "./request"
+import { Response, textFor } from "./response"
+import { prop, HttpError, mimeType } from "./util"
+import { json, urlencoded, text, serveStatic, logger, byteLength } from "./middleware"
+import { multipart, parseMultipart } from "./multipart"
+
+// The end of the chain: 404, or the default error response.
+function finish(error, req, res) {
+  if (error == null) {
+    if (!res.headersSent) { res.status(404).type("txt").send(`Cannot ${req.method} ${req.path}`) }
+    return null
+  }
+  const wanted = prop(error, "status")
+  const status = typeof wanted == "number" && wanted >= 400 && wanted < 600 ? wanted : 500
+  if (status >= 500) {
+    const stack = prop(error, "stack")
+    console.error(`${req.method} ${req.originalUrl}: ${String(error)}${stack == null ? "" : ` (at ${stack})`}`)
+  }
+  if (res.headersSent) { return null }
+  // messages of server errors stay in the log
+  const message = status < 500 ? (prop(error, "message") ?? textFor(status)) : textFor(status)
+  res.cookies = []
+  res.headers = {}
+  res.status(status).type("txt").send(message)
+  return null
+}
+
+export class Application extends RouterCore {
+  locals = {}
+
+  constructor() { super() }
+
+  // Turns one Ophir request into a promise of one Ophir response.
+  handle(raw) {
+    return new Promise((resolve) => {
+      const req = makeRequest(raw)
+      const res = new Response(req, resolve)
+      req.app = this
+      req.res = res
+      // Ophir reads only Content-Length bodies; refuse rather than see an empty one
+      if (raw.headers["transfer-encoding"] != null) {
+        res.status(411).type("txt").send("Length Required")
+        return
+      }
+      this.dispatch(req, res, null, (error) => finish(error, req, res))
+    })
+  }
+
+  // listen(port), listen(port, callback), listen(port, host, callback)
+  listen(port, second = null, third = null) {
+    const host = typeof second == "string" ? second : "127.0.0.1"
+    const ready = typeof second == "function" ? second : third
+    const server = http.createServer(this.handle)
+    const actual = server.listen(port, host)
+    if (ready != null) { ready(actual) }
+    return { port: actual, close: () => server.close() }
+  }
+}
+
+export function phoenix() { return new Application() }
+export function Router(options = {}) { return new RouterCore(options) }
+
+export { json, urlencoded, text, serveStatic, logger, multipart, parseMultipart, byteLength, HttpError, mimeType }

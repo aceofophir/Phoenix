@@ -1,0 +1,58 @@
+// Small helpers shared by the Phoenix modules.
+import url from "url"
+
+export class HttpError extends Error {
+  constructor(status, message, code = null) {
+    super(message)
+    this.name = "HttpError"
+    this.status = status
+    this.code = code
+  }
+}
+
+// Read a key from any value. Class instances throw on missing properties, so check first.
+export function prop(value, key) {
+  if (typeof value != "object" || value == null) { return null }
+  return key in value ? value[key] : null
+}
+
+// Add a value under a key; a repeated key turns into an array.
+export function addValue(target, key, value) {
+  if (!Object.has(target, key)) {
+    target[key] = value
+  } else if (Array.isArray(target[key])) {
+    target[key].push(value)
+  } else {
+    target[key] = [target[key], value]
+  }
+}
+
+export function decodeForm(text) {
+  const out = {}
+  for (const pair of text.split("&")) {
+    if (pair == "") { continue }
+    const parts = pair.split("=")
+    const key = url.decode(parts[0].replaceAll("+", " "))
+    addValue(out, key, url.decode(parts.slice(1).join("=").replaceAll("+", " ")))
+  }
+  return out
+}
+
+const types = {
+  ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8", ".xml": "application/xml",
+  ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+  ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon",
+  ".pdf": "application/pdf", ".zip": "application/zip", ".wasm": "application/wasm",
+  ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".woff": "font/woff", ".woff2": "font/woff2",
+}
+
+// Accepts an extension (".png" or "png"), a short name ("html") or a full MIME type.
+export function mimeType(name) {
+  if (name.includes("/")) { return name }
+  const ext = name.startsWith(".") ? name : `.${name}`
+  return types[ext.toLowerCase()] ?? "application/octet-stream"
+}

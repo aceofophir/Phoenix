@@ -1,0 +1,165 @@
+// The `res` object.
+import fs from "fs"
+import path from "path"
+import url from "url"
+import { HttpError, mimeType } from "./util"
+
+const statusText = {
+  "200": "OK", "201": "Created", "202": "Accepted", "204": "No Content",
+  "301": "Moved Permanently", "302": "Found", "303": "See Other", "304": "Not Modified",
+  "307": "Temporary Redirect", "308": "Permanent Redirect", "400": "Bad Request",
+  "401": "Unauthorized", "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed",
+  "409": "Conflict", "413": "Payload Too Large", "415": "Unsupported Media Type",
+  "422": "Unprocessable Entity", "429": "Too Many Requests", "500": "Internal Server Error",
+  "501": "Not Implemented", "502": "Bad Gateway", "503": "Service Unavailable",
+}
+
+export function textFor(code) { return statusText[`${code}`] ?? `${code}` }
+
+export class Response {
+  statusCode = 200
+  headersSent = false
+  headers = {}
+  cookies = []
+  locals = {}
+  req = null
+  onFinish = null
+
+  constructor(req, onFinish) {
+    this.req = req
+    this.onFinish = onFinish
+  }
+
+  status(code) {
+    this.statusCode = code
+    return this
+  }
+
+  // Header names are case-insensitive: reuse the key that is already there.
+  findHeader(name) {
+    const wanted = name.toLowerCase()
+    return Object.keys(this.headers).find((key) => key.toLowerCase() == wanted)
+  }
+
+  set(name, value = null) {
+    if (typeof name == "object") {
+      for (const [key, v] of Object.entries(name)) { this.set(key, v) }
+      return this
+    }
+    const old = this.findHeader(name)
+    if (old != null) { this.headers = Object.without(this.headers, old) }
+    this.headers[name] = `${value}`
+    return this
+  }
+
+  setHeader(name, value) { return this.set(name, value) }
+  header(name, value = null) { return this.set(name, value) }
+
+  get(name) {
+    const key = this.findHeader(name)
+    return key == null ? null : this.headers[key]
+  }
+
+  type(name) { return this.set("Content-Type", mimeType(name)) }
+
+  cookie(name, value, options = {}) {
+    let text = `${name}=${url.encode(`${value}`)}; Path=${options.path ?? "/"}`
+    if (options.maxAge != null) { text += `; Max-Age=${Math.floor(options.maxAge / 1000)}` }
+    if (options.domain != null) { text += `; Domain=${options.domain}` }
+    if (options.httpOnly ?? false) { text += "; HttpOnly" }
+    if (options.secure ?? false) { text += "; Secure" }
+    if (options.sameSite != null) { text += `; SameSite=${options.sameSite}` }
+    this.cookies.push(text)
+    return this
+  }
+
+  clearCookie(name, options = {}) {
+    return this.cookie(name, "", { ...options, maxAge: 0 })
+  }
+
+  // Ophir takes headers as an object, so one name can appear only once. Header names
+  // ignore case, so each cookie gets its own capitalisation of "set-cookie".
+  wireHeaders() {
+    const out = { ...this.headers }
+    if (this.cookies.length > 512) { throw new RangeError("too many cookies in one response") }
+    for (let i = 0; i < this.cookies.length; i++) {
+      let name = ""
+      let bit = 1
+      for (const ch of "set-cookie") {
+        if (ch == "-") {
+          name += ch
+          continue
+        }
+        name += (i & bit) != 0 ? ch.toUpperCase() : ch
+        bit *= 2
+      }
+      out[name] = this.cookies[i]
+    }
+    return out
+  }
+
+  // Every response goes through here.
+  end(body = "") {
+    if (this.headersSent) { throw new Error("response was already sent") }
+    const headers = this.wireHeaders()
+    this.headersSent = true
+    const empty = this.req.method == "HEAD" || this.statusCode == 204 || this.statusCode == 304
+    this.onFinish({ status: this.statusCode, headers, body: empty ? "" : body })
+    return this
+  }
+
+  send(body = null) {
+    if (body == null) { return this.end("") }
+    if (typeof body == "string") {
+      if (this.get("Content-Type") == null) { this.type("html") }
+      return this.end(body)
+    }
+    return this.json(body)
+  }
+
+  json(value) {
+    const text = JSON.stringify(value)
+    if (this.get("Content-Type") == null) { this.type("json") }
+    return this.end(text)
+  }
+
+  sendStatus(code) {
+    return this.status(code).type("txt").send(textFor(code))
+  }
+
+  // redirect(url) or redirect(status, url)
+  redirect(first, second = null) {
+    const target = second == null ? first : second
+    this.status(second == null ? 302 : first)
+    this.set("Location", target)
+    return this.type("txt").send(`Redirecting to ${target}`)
+  }
+
+  // With options.root the file must stay inside that directory.
+  sendFile(file, options = {}) {
+    let full = file
+    if (options.root != null) {
+      if (path.isAbsolute(file) || file.split("/").includes("..")) {
+        throw new HttpError(403, "Forbidden")
+      }
+      full = path.join(options.root, file)
+    }
+    if (!fs.exists(full) || !fs.stat(full).isFile) { throw new HttpError(404, "Not Found") }
+    const data = fs.readFile(full)
+    if (this.get("Content-Type") == null) { this.type(path.extname(full)) }
+    return this.end(data)
+  }
+
+  attachment(name = null) {
+    if (name == null) { return this.set("Content-Disposition", "attachment") }
+    const base = path.basename(name)
+    const safe = base.replaceAll("\\", "_").replaceAll('"', "_").replaceAll("\r", "_").replaceAll("\n", "_")
+    this.type(path.extname(base))
+    return this.set("Content-Disposition", `attachment; filename="${safe}"`)
+  }
+
+  download(file, name = null) {
+    this.attachment(name ?? path.basename(file))
+    return this.sendFile(file)
+  }
+}

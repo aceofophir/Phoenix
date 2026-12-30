@@ -1,0 +1,98 @@
+// Built-in middleware: body parsers, static files, logger.
+import fs from "fs"
+import path from "path"
+import url from "url"
+import crypto from "crypto"
+import { HttpError, decodeForm } from "./util"
+
+// The byte length of a string. `.length` counts characters, which is wrong for files.
+export function byteLength(data) {
+  const encoded = crypto.base64Encode(data)
+  if (encoded == "") { return 0 }
+  const padding = encoded.endsWith("==") ? 2 : (encoded.endsWith("=") ? 1 : 0)
+  return encoded.length / 4 * 3 - padding
+}
+
+function checkLimit(req, limit) {
+  if (limit != null && byteLength(req.rawBody) > limit) {
+    throw new HttpError(413, "Payload Too Large", "LIMIT_BODY")
+  }
+}
+
+export function json(options = {}) {
+  return (req, res, next) => {
+    if (req.body == null && req.is("json")) {
+      checkLimit(req, options.limit)
+      try {
+        req.body = req.rawBody.trim() == "" ? {} : JSON.parse(req.rawBody)
+      } catch (e) {
+        return next(new HttpError(400, "Invalid JSON body", "BAD_JSON"))
+      }
+    }
+    return next()
+  }
+}
+
+export function urlencoded(options = {}) {
+  return (req, res, next) => {
+    if (req.body == null && req.is("application/x-www-form-urlencoded")) {
+      checkLimit(req, options.limit)
+      req.body = decodeForm(req.rawBody)
+    }
+    return next()
+  }
+}
+
+export function text(options = {}) {
+  return (req, res, next) => {
+    if (req.body == null && req.is(options.type ?? "text/plain")) {
+      checkLimit(req, options.limit)
+      req.body = req.rawBody
+    }
+    return next()
+  }
+}
+
+// Serve files from a directory, like express.static. Options: index, maxAge (ms), dotfiles.
+export function serveStatic(root, options = {}) {
+  const base = path.resolve(root)
+  const index = options.index ?? "index.html"
+  const zero = url.decode("%00")
+
+  return (req, res, next) => {
+    if (req.method != "GET" && req.method != "HEAD") { return next() }
+    const parts = url.decode(req.path).split("/").filter((p) => p != "" && p != ".")
+    const hidden = !(options.dotfiles ?? false) && parts.some((p) => p.startsWith("."))
+    if (hidden || parts.includes("..") || parts.some((p) => p.includes(zero))) { return next() }
+
+    let file = path.join(base, ...parts)
+    if (!fs.exists(file)) { return next() }
+    if (fs.stat(file).isDirectory) {
+      // without the slash, relative links in the page would point one level too high
+      const address = req.originalUrl.split("?")
+      if (!address[0].endsWith("/")) {
+        // drop empty segments: a location starting with // would leave this site
+        address[0] = "/" + address[0].split("/").filter((p) => p != "").join("/") + "/"
+        return res.redirect(301, address.join("?").replace("//?", "/?"))
+      }
+      file = path.join(file, index)
+      if (!fs.exists(file)) { return next() }
+    }
+    if (options.maxAge != null) {
+      res.set("Cache-Control", `public, max-age=${Math.floor(options.maxAge / 1000)}`)
+    }
+    return res.sendFile(file)
+  }
+}
+
+export function logger() {
+  return async (req, res, next) => {
+    const started = Date.now()
+    const finish = res.onFinish
+    res.onFinish = (reply) => {
+      console.log(`${req.method} ${req.originalUrl} ${reply.status} ${Date.now() - started}ms`)
+      finish(reply)
+    }
+    return next()
+  }
+}
