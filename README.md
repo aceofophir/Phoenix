@@ -1,7 +1,6 @@
 # Phoenix
 
-An Express-style web microframework for OphirScript 0.2.0, written entirely in OphirScript.
-The interpreter needs no changes.
+An ExpressJS-style web microframework for [OphirScript](https://github.com/aceofophir/ophirscript).
 
 ```javascript
 import { phoenix, json, multipart } from "./phoenix/phoenix"
