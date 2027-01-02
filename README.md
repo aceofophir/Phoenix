@@ -1,3 +1,5 @@
+<img width="586" height="879" alt="pnx" src="https://github.com/user-attachments/assets/52ea4d94-841b-4736-aa28-e8ace4899c4c" />
+
 # Phoenix
 
 An ExpressJS-style web microframework for [OphirScript](https://github.com/aceofophir/ophirscript).
